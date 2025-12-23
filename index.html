@@ -1,0 +1,1159 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Tram Platform (Tap to Board)</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; background:#071022; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; touch-action:manipulation; }
+    * { -webkit-tap-highlight-color: transparent; -webkit-user-select:none; user-select:none; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<script>
+(() => {
+  // --------- Canvas / virtual resolution (iPad landscape friendly: 1024x768) ---------
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const VW = 1024, VH = 768;
+  let dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  let scale = 1, offsetX = 0, offsetY = 0;
+
+  function resize() {
+    dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const w = window.innerWidth, h = window.innerHeight;
+    const s = Math.min(w / VW, h / VH);
+    scale = s;
+    offsetX = (w - VW * s) / 2;
+    offsetY = (h - VH * s) / 2;
+
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener("resize", resize, { passive:true });
+  resize();
+
+  function toVirtual(clientX, clientY) {
+    return { x: (clientX - offsetX)/scale, y: (clientY - offsetY)/scale };
+  }
+
+  // --------- Tiny audio (iOS unlock on first tap) ---------
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = AC ? new AC() : null;
+    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(()=>{});
+  }
+  function tone(freq, dur=0.12, type="triangle", gain=0.05) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, now);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(gain, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(now); o.stop(now + dur + 0.02);
+  }
+  const sfx = {
+    board() { tone(660, 0.10, "triangle", 0.06); },
+    nope()  { tone(180, 0.12, "sine", 0.05); },
+    depart(){ tone(220, 0.20, "sine", 0.04); setTimeout(()=>tone(140,0.18,"sine",0.03), 90); },
+    leave() { tone(260, 0.10, "sine", 0.04); }
+  };
+
+  // --------- Helpers ---------
+  const lerp = (a,b,t)=>a+(b-a)*t;
+  const clamp = (v,a,b)=>Math.max(a, Math.min(b,v));
+
+  function rr(ctx, x,y,w,h,r) {
+    r = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y, x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x, y+h, r);
+    ctx.arcTo(x, y+h, x, y, r);
+    ctx.arcTo(x, y, x+w, y, r);
+    ctx.closePath();
+  }
+  function shadow(fn, blur, ox=0, oy=8, color="rgba(0,0,0,0.30)") {
+    ctx.save();
+    ctx.shadowBlur = blur;
+    ctx.shadowOffsetX = ox;
+    ctx.shadowOffsetY = oy;
+    ctx.shadowColor = color;
+    fn();
+    ctx.restore();
+  }
+
+  // --------- Game tuning (simple for 5.5yo) ---------
+  const LEVEL_SECONDS = 60;
+  const LEAVE_LIMIT = 8;
+
+  const ARRIVAL_EVERY = 1.35;     // new person cadence
+  const MAX_QUEUE = 12;           // hard cap to keep scene readable
+  const PATIENCE = 12.0;          // seconds before they stomp off
+  const BOARD_BEAT = 0.35;        // readable boarding beat
+  const TRAM_CAPACITY = 9;
+  const TRAM_STOP_TIME = 9.0;     // seconds before leaving even if not full
+  const WAVE_DURATION = 10.0;     // 1 tram, then 2, repeat every 10s
+  const WAVE_PATTERN = [1,2];     // 1 → 2 → 1 → 2 …
+
+  // --------- Visual palette (toy diorama, no emoji) ---------
+  const TRAM_STYLES = [
+    { base:"#ff4b5c", deep:"#b81f2d", accent:"#ffd6db", name:"Red",   number: 1, pattern:"stripes" },
+    { base:"#3aa0ff", deep:"#1e5fa8", accent:"#d6ecff", name:"Blue",  number: 2, pattern:"dots" },
+    { base:"#45d07a", deep:"#1f7a42", accent:"#d8ffe6", name:"Green", number: 3, pattern:"chevron" },
+    { base:"#ffd34d", deep:"#b88912", accent:"#fff0c2", name:"Gold",  number: 4, pattern:"grid" },
+  ];
+
+  // --------- Scene layout ---------
+  const PLATFORM_Y = 220;
+  const TRACK_Y = 520;
+
+  // Two stopping marks on the SAME track: front & rear
+  const STOP_FRONT = { x: 610, y: 420 };
+  const STOP_REAR  = { x: 430, y: 446 };
+
+  const TRAM_W = 320, TRAM_H = 140;
+
+  const QUEUE_ANCHOR = { x: 170, y: 290 };
+  const QUEUE_SPACING = 52;
+
+  // --------- State ---------
+  let t = 0;
+  let last = performance.now();
+
+  const state = {
+    mode: "play",         // play | win | lose
+    levelTime: 0,
+    waveTime: 0,
+    waveIndex: 0,
+    desiredTrams: 1,
+
+    arrivalTimer: 0,
+
+    leftCount: 0,
+
+    particles: [],
+    popups: [],
+
+    // one buffered tap per tram
+  };
+
+  const queue = [];
+  const trams = [];  // up to 2 active
+
+  // --------- Entities ---------
+  function makePerson() {
+    const style = TRAM_STYLES[(Math.random()*3)|0]; // keep 3 styles for simplicity
+    const id = "p_" + Math.random().toString(16).slice(2);
+    return {
+      id,
+      style,
+      x: QUEUE_ANCHOR.x - 120,
+      y: QUEUE_ANCHOR.y + 240,
+      tx: 0, ty: 0,
+      w: 54, h: 64,
+      phase: Math.random()*6.28,
+      state: "walking_in", // walking_in | queued | boarding | leaving
+      wait: 0,
+      vx: 0, vy: 0,
+      glow: 0
+    };
+  }
+
+  function makeTram(stopIndex) {
+    const style = TRAM_STYLES[(Math.random()*3)|0]; // 3 colors, kid-simple
+    const id = "t_" + Math.random().toString(16).slice(2);
+    const stop = stopIndex === 0 ? STOP_FRONT : STOP_REAR;
+    return {
+      id,
+      stopIndex,
+      style,
+      number: style.number,
+      x: VW + 80,
+      y: stop.y,
+      tx: stop.x,
+      w: TRAM_W, h: TRAM_H,
+      seats: 0,
+      capacity: TRAM_CAPACITY,
+      stopMax: TRAM_STOP_TIME,
+      stopTime: TRAM_STOP_TIME,
+
+      state: "arriving", // arriving | stopped | leaving
+      vx: 520,
+
+      doors: 0,          // 0 closed, 1 open
+      doorPulse: 0,
+
+      cooldown: 0,
+      buffered: false,
+
+      glow: 0
+    };
+  }
+
+  function resetGame() {
+    state.mode = "play";
+    state.levelTime = 0;
+    state.waveTime = 0;
+    state.waveIndex = 0;
+    state.desiredTrams = WAVE_PATTERN[0];
+
+    state.arrivalTimer = 0;
+    state.leftCount = 0;
+
+    state.particles.length = 0;
+    state.popups.length = 0;
+
+    queue.length = 0;
+    trams.length = 0;
+
+    // Start with 1 tram (front stop)
+    trams.push(makeTram(0));
+
+    // Seed a few people
+    for (let i=0;i<4;i++) {
+      const p = makePerson();
+      p.state = "queued";
+      queue.push(p);
+    }
+    updateQueueTargets();
+    for (const p of queue) { p.x = p.tx; p.y = p.ty; }
+  }
+
+  resetGame();
+
+  // --------- Queue positioning ---------
+  function updateQueueTargets() {
+    let idx = 0;
+    for (const p of queue) {
+      if (p.state === "queued" || p.state === "walking_in") {
+        p.tx = QUEUE_ANCHOR.x;
+        p.ty = QUEUE_ANCHOR.y + idx*QUEUE_SPACING;
+        idx++;
+      }
+    }
+  }
+
+  // --------- Effects ---------
+  function addParticle(x,y,col,n=10) {
+    for (let i=0;i<n;i++){
+      state.particles.push({
+        x,y,
+        vx:(Math.random()*2-1)*180,
+        vy:(Math.random()*2-1)*180 - 80,
+        life: 0.55 + Math.random()*0.35,
+        tt:0,
+        r: 3 + Math.random()*4,
+        col
+      });
+    }
+  }
+  function popup(text, x, y, col="rgba(255,255,255,0.92)") {
+    state.popups.push({ text, x, y, col, tt:0, life:0.9 });
+  }
+
+  // --------- Tram boarding logic ---------
+  function boardIntoTram(tram) {
+    if (state.mode !== "play") return;
+    if (tram.state !== "stopped") return;
+    if (tram.seats >= tram.capacity) { sfx.nope(); tram.doorPulse = 0.35; return; }
+
+    // must have someone waiting
+    const person = queue.find(p => p.state === "queued");
+    if (!person) { sfx.nope(); tram.doorPulse = 0.35; return; }
+
+    // Begin boarding (visual beat)
+    person.state = "boarding";
+    person.bt = 0;
+    person.bx0 = person.x; person.by0 = person.y;
+
+    // Door area
+    const doorX = tram.x + tram.w - 74;
+    const doorY = tram.y + 54;
+    person.bx1 = doorX - 18;
+    person.by1 = doorY + 10;
+
+    tram.seats += 1;
+    tram.cooldown = BOARD_BEAT;
+    tram.buffered = false;
+    tram.doorPulse = BOARD_BEAT;
+
+    sfx.board();
+    addParticle(person.x + person.w/2, person.y + person.h/2, tram.style.accent, 10);
+
+    // After increment, if full -> leave immediately (doors close)
+    if (tram.seats >= tram.capacity) {
+      popup("Full!", tram.x + tram.w - 120, tram.y + 28, "rgba(255,255,255,0.92)");
+      departTram(tram, true);
+    } else {
+      popup("Hop!", person.x + 22, person.y - 10, "rgba(255,255,255,0.88)");
+    }
+
+    // Maintain queue spacing
+    updateQueueTargets();
+  }
+
+  function departTram(tram, fromFull=false) {
+    if (tram.state !== "stopped") return;
+    tram.state = "leaving";
+    tram.vx = 720;
+    tram.doors = 0; // close
+    sfx.depart();
+  }
+
+  function ensureTramsForWave() {
+    // desiredTrams = 1: only front stop used
+    // desiredTrams = 2: both stops used
+    const wantRear = (state.desiredTrams === 2);
+
+    const front = trams.find(tr => tr.stopIndex === 0);
+    const rear  = trams.find(tr => tr.stopIndex === 1);
+
+    if (!front) trams.push(makeTram(0));
+    if (wantRear) {
+      if (!rear) {
+        const r = makeTram(1);
+        r.x = VW + 180; // arrive slightly later
+        trams.push(r);
+      }
+    } else {
+      // if rear exists, ask it to leave soon without replacing
+      if (rear && rear.state === "stopped") {
+        rear.stopTime = Math.min(rear.stopTime, 0.9);
+      }
+    }
+  }
+
+  // --------- Input ---------
+  function hitTram(x,y) {
+    // choose nearest topmost (front tram area slightly higher priority)
+    let best = null, bestD = 1e9;
+    for (const tr of trams) {
+      if (x>=tr.x && x<=tr.x+tr.w && y>=tr.y && y<=tr.y+tr.h) {
+        const cx = tr.x + tr.w/2, cy = tr.y + tr.h/2;
+        const d = (x-cx)*(x-cx) + (y-cy)*(y-cy);
+        if (d < bestD) { bestD = d; best = tr; }
+      }
+    }
+    return best;
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    ensureAudio();
+    const p = toVirtual(e.clientX, e.clientY);
+    if (p.x < 0 || p.x > VW || p.y < 0 || p.y > VH) return;
+
+    if (state.mode === "win" || state.mode === "lose") {
+      // button
+      const bx = VW/2 - 150, by = VH/2 + 88, bw = 300, bh = 76;
+      if (p.x>=bx && p.x<=bx+bw && p.y>=by && p.y<=by+bh) {
+        resetGame();
+      }
+      return;
+    }
+
+    const tr = hitTram(p.x, p.y);
+    if (!tr) return;
+
+    // tap responsiveness: 0.35s beat with ONE buffered tap
+    if (tr.cooldown > 0) {
+      if (!tr.buffered) tr.buffered = true;
+      return;
+    }
+    boardIntoTram(tr);
+  }, { passive:true });
+
+  // Prevent iOS double-tap zoom
+  let lastTap = 0;
+  document.addEventListener("touchend", (e) => {
+    const now = Date.now();
+    if (now - lastTap <= 300) e.preventDefault();
+    lastTap = now;
+  }, { passive:false });
+
+  // --------- Update loop ---------
+  function update(dt) {
+    t += dt;
+
+    // particles/popups still animate in overlays
+    updateParticles(dt);
+    updatePopups(dt);
+
+    if (state.mode !== "play") return;
+
+    // Level time
+    state.levelTime += dt;
+    if (state.levelTime >= LEVEL_SECONDS) {
+      state.mode = "win";
+      return;
+    }
+
+    // Wave management
+    state.waveTime += dt;
+    if (state.waveTime >= WAVE_DURATION) {
+      state.waveTime = 0;
+      state.waveIndex++;
+      state.desiredTrams = WAVE_PATTERN[state.waveIndex % WAVE_PATTERN.length];
+      ensureTramsForWave();
+    } else {
+      // also ensure if a tram departed and we are meant to have it
+      ensureTramsForWave();
+    }
+
+    // Person arrivals
+    state.arrivalTimer += dt;
+    if (state.arrivalTimer >= ARRIVAL_EVERY) {
+      state.arrivalTimer = 0;
+      if (queue.length < MAX_QUEUE) {
+        queue.push(makePerson());
+        updateQueueTargets();
+      }
+    }
+
+    // Update people
+    for (const p of queue) {
+      p.phase += dt * 6;
+      const bob = Math.sin(p.phase) * 1.6;
+
+      if (p.state === "walking_in") {
+        // walk to end position (which may move as queue changes)
+        const sp = 260;
+        const dx = p.tx - p.x;
+        const dy = p.ty - p.y;
+        const d = Math.hypot(dx, dy);
+        if (d < 4) {
+          p.state = "queued";
+          p.x = p.tx; p.y = p.ty;
+          p.wait = 0;
+        } else {
+          p.x += (dx / d) * sp * dt;
+          p.y += (dy / d) * sp * dt;
+        }
+        p._bob = bob;
+      } else if (p.state === "queued") {
+        p.x = lerp(p.x, p.tx, 1 - Math.pow(0.001, dt));
+        p.y = lerp(p.y, p.ty, 1 - Math.pow(0.001, dt));
+        p._bob = bob;
+
+        p.wait += dt;
+        if (p.wait >= PATIENCE) {
+          // leave (stomp off)
+          p.state = "leaving";
+          p.vx = -220 - Math.random()*80;
+          p.vy = -90 - Math.random()*50;
+          p._angry = 1;
+          state.leftCount++;
+          sfx.leave();
+          popup("Hmph!", p.x + 18, p.y - 8, "rgba(255,210,210,0.95)");
+          addParticle(p.x + p.w/2, p.y + 6, "rgba(255,90,90,0.85)", 10);
+
+          // lose condition
+          if (state.leftCount >= LEAVE_LIMIT) state.mode = "lose";
+
+          updateQueueTargets();
+        }
+      } else if (p.state === "boarding") {
+        p.bt += dt;
+        const u = clamp(p.bt / 0.28, 0, 1);
+        const arc = Math.sin(u*Math.PI) * -18;
+        p.x = lerp(p.bx0, p.bx1, u);
+        p.y = lerp(p.by0, p.by1, u) + arc;
+        p._bob = 0;
+        if (u >= 1) p._remove = true;
+      } else if (p.state === "leaving") {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 520 * dt;
+        p._angry = Math.max(0, (p._angry||0) - dt*1.3);
+        p._bob = 0;
+      }
+    }
+
+    // Remove boarded / offscreen leavers
+    for (let i=queue.length-1; i>=0; i--) {
+      const p = queue[i];
+      if (p._remove) queue.splice(i,1);
+      else if (p.state === "leaving") {
+        if (p.x < -220 || p.y > VH + 220) queue.splice(i,1);
+      }
+    }
+
+    // Update trams
+    for (const tr of trams) {
+      // Glow pulse from doorPulse/click feedback
+      tr.glow = lerp(tr.glow, tr.doorPulse > 0 ? 1 : 0, 1 - Math.pow(0.0001, dt));
+      tr.doorPulse = Math.max(0, tr.doorPulse - dt);
+
+      if (tr.cooldown > 0) {
+        tr.cooldown -= dt;
+        if (tr.cooldown <= 0 && tr.buffered && tr.state === "stopped") {
+          // play buffered tap once
+          tr.buffered = false;
+          boardIntoTram(tr);
+        }
+      }
+
+      if (tr.state === "arriving") {
+        const sp = 680;
+        tr.x = lerp(tr.x, tr.tx, 1 - Math.pow(0.00001, dt));
+        if (Math.abs(tr.x - tr.tx) < 2) {
+          tr.x = tr.tx;
+          tr.state = "stopped";
+          tr.doors = 1;
+          tr.stopTime = tr.stopMax;
+          tr.buffered = false;
+          tr.cooldown = 0;
+        }
+      } else if (tr.state === "stopped") {
+        // stop timer
+        tr.stopTime -= dt;
+        tr.doors = lerp(tr.doors, 1, 1 - Math.pow(0.0001, dt));
+
+        // door pulse while boarding (close a bit then open)
+        if (tr.cooldown > 0) {
+          const pulseU = clamp(tr.cooldown / BOARD_BEAT, 0, 1);
+          // quickly dip doors then reopen
+          tr.doors = 0.55 + (1 - pulseU) * 0.45;
+        }
+
+        if (tr.stopTime <= 0) {
+          // leave even if not full
+          departTram(tr, false);
+        }
+      } else if (tr.state === "leaving") {
+        tr.x += tr.vx * dt;
+        tr.doors = lerp(tr.doors, 0, 1 - Math.pow(0.0001, dt));
+
+        if (tr.x > VW + 420) {
+          tr._remove = true;
+        }
+      }
+    }
+
+    // Remove departed trams, and conditionally replace based on wave desire
+    for (let i=trams.length-1; i>=0; i--) {
+      const tr = trams[i];
+      if (tr._remove) trams.splice(i,1);
+    }
+
+    // Ensure wave trams remain present
+    ensureTramsForWave();
+  }
+
+  function updateParticles(dt) {
+    for (let i=state.particles.length-1;i>=0;i--){
+      const p = state.particles[i];
+      p.tt += dt;
+      p.x += p.vx*dt;
+      p.y += p.vy*dt;
+      p.vy += 460*dt;
+      if (p.tt >= p.life) state.particles.splice(i,1);
+    }
+  }
+  function updatePopups(dt) {
+    for (let i=state.popups.length-1;i>=0;i--){
+      const p = state.popups[i];
+      p.tt += dt;
+      p.y -= 26*dt;
+      if (p.tt >= p.life) state.popups.splice(i,1);
+    }
+  }
+
+  // --------- Rendering ---------
+  function drawBackground() {
+    // Sky gradient
+    const g = ctx.createLinearGradient(0,0,0,VH);
+    g.addColorStop(0, "#063a66");
+    g.addColorStop(0.55, "#0b2342");
+    g.addColorStop(1, "#071022");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,VW,VH);
+
+    // soft bokeh
+    ctx.globalAlpha = 0.10;
+    for (let i=0;i<16;i++){
+      const x = (i*88 + (t*14)%160) % VW;
+      const y = 70 + (i%6)*42;
+      ctx.beginPath();
+      ctx.fillStyle = "rgba(255,255,255,0.4)";
+      ctx.arc(x,y, 10 + (i%5)*3, 0, Math.PI*2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Platform area
+    ctx.fillStyle = "#121a2b";
+    ctx.fillRect(0, PLATFORM_Y, VW, 220);
+
+    // Platform top edge
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.fillRect(0, PLATFORM_Y, VW, 4);
+
+    // Safety line
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = "#ffd34d";
+    ctx.fillRect(0, PLATFORM_Y + 190, VW, 6);
+    ctx.globalAlpha = 1;
+
+    // Track bed
+    ctx.fillStyle = "#0d1322";
+    ctx.fillRect(0, TRACK_Y, VW, VH - TRACK_Y);
+
+    // Rails
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(0, TRACK_Y + 44);
+    ctx.lineTo(VW, TRACK_Y + 44);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(0, TRACK_Y + 92);
+    ctx.lineTo(VW, TRACK_Y + 92);
+    ctx.stroke();
+
+    // sleepers
+    ctx.globalAlpha = 0.18;
+    ctx.fillStyle = "#ffffff";
+    for (let i=0;i<22;i++){
+      rr(ctx, 20 + i*48, TRACK_Y + 56, 24, 18, 6);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Stop markers (front/rear) on same track
+    drawStopMarker(STOP_REAR.x + TRAM_W - 58, STOP_REAR.y + TRAM_H + 20, "Rear stop");
+    drawStopMarker(STOP_FRONT.x + TRAM_W - 58, STOP_FRONT.y + TRAM_H + 20, "Front stop");
+
+    // Station sign
+    drawStationSign(70, 260);
+    drawBench(760, 330);
+    drawTree(920, 240, 1.0);
+    drawTree(965, 290, 0.85);
+  }
+
+  function drawStopMarker(x,y, label) {
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "rgba(255,255,255,0.65)";
+    ctx.beginPath();
+    ctx.ellipse(x, y, 54, 14, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawTree(x,y,s=1) {
+    ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.22)";
+      ctx.beginPath();
+      ctx.ellipse(0, 120, 54, 14, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 8);
+
+    ctx.fillStyle = "#6b4c2a";
+    rr(ctx, -12, 54, 24, 78, 10); ctx.fill();
+
+    const grad = ctx.createRadialGradient(-10, 40, 10, 0, 30, 80);
+    grad.addColorStop(0, "#67e09b");
+    grad.addColorStop(1, "#1c8b4a");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(-22, 44, 42, 0, Math.PI*2);
+    ctx.arc(18, 40, 52, 0, Math.PI*2);
+    ctx.arc(0, 12, 58, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawBench(x,y) {
+    ctx.save(); ctx.translate(x,y);
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.22)";
+      ctx.beginPath();
+      ctx.ellipse(80, 64, 88, 14, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 7);
+
+    rr(ctx, 10, 22, 150, 24, 12);
+    ctx.fillStyle = "#2a3550"; ctx.fill();
+
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#ffffff";
+    for (let i=0;i<4;i++){ rr(ctx, 20 + i*35, 26, 22, 16, 8); ctx.fill(); }
+    ctx.globalAlpha = 1;
+
+    ctx.fillStyle = "#1c2438";
+    rr(ctx, 26, 40, 18, 34, 8); ctx.fill();
+    rr(ctx, 126, 40, 18, 34, 8); ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawStationSign(x,y) {
+    ctx.save(); ctx.translate(x,y);
+
+    shadow(() => {
+      rr(ctx, 0, 0, 250, 70, 22);
+      ctx.fillStyle = "#f5fbff";
+      ctx.fill();
+    }, 18, 0, 10, "rgba(0,0,0,0.35)");
+
+    rr(ctx, 10, 10, 230, 50, 18);
+    ctx.fillStyle = "#20314d";
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "800 24px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText("TRAM PLATFORM", 26, 44);
+
+    ctx.restore();
+  }
+
+  function drawHUD() {
+    // Top bar background
+    ctx.save();
+    ctx.globalAlpha = 0.20;
+    rr(ctx, 20, 18, 984, 74, 22);
+    ctx.fillStyle = "#0b1528";
+    ctx.fill();
+    ctx.restore();
+
+    // Time left
+    const left = Math.max(0, LEVEL_SECONDS - state.levelTime);
+    const sec = Math.ceil(left);
+
+    ctx.save();
+    ctx.fillStyle = "rgba(255,255,255,0.90)";
+    ctx.font = "800 26px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText(`Time: ${sec}s`, 44, 62);
+
+    // People left
+    ctx.fillStyle = "rgba(255,255,255,0.88)";
+    ctx.font = "800 26px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText(`Left: ${state.leftCount}/${LEAVE_LIMIT}`, 790, 62);
+
+    // Time bar
+    const frac = clamp(state.levelTime / LEVEL_SECONDS, 0, 1);
+    const bx = 220, by = 52, bw = 520, bh = 14;
+
+    ctx.globalAlpha = 0.22;
+    rr(ctx, bx, by, bw, bh, 8);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    rr(ctx, bx, by, bw*(1-frac), bh, 8);
+    ctx.fillStyle = "rgba(255,255,255,0.72)";
+    ctx.fill();
+
+    // Current wave indicator
+    ctx.globalAlpha = 0.82;
+    ctx.font = "700 18px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.70)";
+    ctx.fillText(`Wave: ${state.desiredTrams === 1 ? "1 tram" : "2 trams"}`, 44, 88);
+
+    ctx.restore();
+  }
+
+  function drawQueueGuide() {
+    ctx.save();
+    ctx.globalAlpha = 0.14;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 6;
+    ctx.setLineDash([14,14]);
+    ctx.beginPath();
+    ctx.moveTo(QUEUE_ANCHOR.x + 26, QUEUE_ANCHOR.y - 6);
+    ctx.lineTo(QUEUE_ANCHOR.x + 26, QUEUE_ANCHOR.y + 520);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  function drawPerson(p) {
+    const x = p.x, y = p.y + (p._bob || 0);
+
+    // shadow
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.22)";
+      ctx.beginPath();
+      ctx.ellipse(x + p.w/2, y + p.h + 10, 22, 8, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 10, 0, 7);
+
+    // hoodie body
+    const bg = ctx.createLinearGradient(x, y, x, y+p.h);
+    bg.addColorStop(0, p.style.base);
+    bg.addColorStop(1, p.style.deep);
+
+    shadow(() => {
+      rr(ctx, x+6, y+18, p.w-12, p.h-18, 18);
+      ctx.fillStyle = bg;
+      ctx.fill();
+    }, 10, 0, 6);
+
+    // head (stylized)
+    ctx.save();
+    const skin = ctx.createLinearGradient(x, y, x, y+40);
+    skin.addColorStop(0, "#ffe3c6");
+    skin.addColorStop(1, "#f1c39a");
+    ctx.fillStyle = skin;
+    ctx.beginPath();
+    ctx.arc(x + p.w/2, y+18, 16, 0, Math.PI*2);
+    ctx.fill();
+
+    // cap brim
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = "#091221";
+    rr(ctx, x + p.w/2 - 16, y+4, 32, 12, 8);
+    ctx.fill();
+    ctx.restore();
+
+    // simple "ticket" badge (colour + number), purely decorative now
+    ctx.save();
+    ctx.globalAlpha = 0.90;
+    ctx.fillStyle = "rgba(255,255,255,0.78)";
+    ctx.beginPath();
+    ctx.arc(x+16, y+40, 11, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.fillStyle = p.style.base;
+    ctx.beginPath();
+    ctx.arc(x+16, y+40, 7, 0, Math.PI*2);
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.font = "900 10px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText(String(p.style.number), x+13, y+44);
+    ctx.restore();
+
+    // patience cue (subtle): as they get impatient, a tiny red underline grows
+    if (p.state === "queued") {
+      const frac = clamp(p.wait / PATIENCE, 0, 1);
+      if (frac > 0.45) {
+        ctx.save();
+        ctx.globalAlpha = 0.55 * frac;
+        ctx.fillStyle = "rgba(255,90,90,0.9)";
+        rr(ctx, x+10, y + p.h + 2, (p.w-20)*frac, 5, 3);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // angry marker when leaving
+    if (p._angry && p._angry > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = 0.9 * p._angry;
+      ctx.fillStyle = "rgba(255,90,90,0.95)";
+      ctx.beginPath();
+      ctx.moveTo(x+p.w/2, y-18);
+      ctx.lineTo(x+p.w/2-12, y-2);
+      ctx.lineTo(x+p.w/2+12, y-2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawTram(tr) {
+    const x = tr.x, y = tr.y;
+
+    // ground shadow
+    shadow(() => {
+      ctx.fillStyle = "rgba(0,0,0,0.28)";
+      ctx.beginPath();
+      ctx.ellipse(x + tr.w/2, y + tr.h + 24, tr.w*0.42, 20, 0, 0, Math.PI*2);
+      ctx.fill();
+    }, 14, 0, 10);
+
+    // glow ring feedback (tap/nope)
+    if (tr.glow > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = 0.25 * tr.glow;
+      ctx.fillStyle = tr.style.accent;
+      ctx.beginPath();
+      ctx.ellipse(x + tr.w/2, y + tr.h + 24, tr.w*0.46, 24, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // body
+    const bodyGrad = ctx.createLinearGradient(x, y, x, y+tr.h);
+    bodyGrad.addColorStop(0, tr.style.base);
+    bodyGrad.addColorStop(1, tr.style.deep);
+
+    shadow(() => {
+      rr(ctx, x, y, tr.w, tr.h, 26);
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+    }, 18, 0, 12);
+
+    // highlight strip
+    ctx.save();
+    ctx.globalAlpha = 0.20;
+    const hg = ctx.createLinearGradient(x, y, x+tr.w, y);
+    hg.addColorStop(0, "rgba(255,255,255,0)");
+    hg.addColorStop(0.35, "rgba(255,255,255,0.7)");
+    hg.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = hg;
+    rr(ctx, x+16, y+16, tr.w-32, 22, 16);
+    ctx.fill();
+    ctx.restore();
+
+    // windows
+    ctx.save();
+    const wg = ctx.createLinearGradient(x, y, x, y+70);
+    wg.addColorStop(0, "#cfe9ff");
+    wg.addColorStop(1, "#6cb6ff");
+    ctx.fillStyle = wg;
+    ctx.globalAlpha = 0.92;
+    rr(ctx, x+22, y+36, tr.w-110, 48, 18);
+    ctx.fill();
+
+    // window dividers
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#20314d";
+    for (let i=0;i<4;i++){
+      rr(ctx, x+56 + i*52, y+42, 10, 38, 6);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // doors (slide panels)
+    drawDoors(tr, x, y);
+
+    // seats indicator (9 dots)
+    drawSeats(tr, x, y);
+
+    // number plate (big)
+    drawTramNumber(tr, x, y);
+
+    // stop timer bar
+    drawStopTimer(tr, x, y);
+
+    // wheels
+    drawWheel(x+64, y+tr.h-6);
+    drawWheel(x+tr.w-94, y+tr.h-6);
+  }
+
+  function drawWheel(cx, cy) {
+    shadow(() => {
+      ctx.fillStyle = "#101828";
+      ctx.beginPath(); ctx.arc(cx, cy, 18, 0, Math.PI*2); ctx.fill();
+    }, 10, 0, 6);
+    ctx.fillStyle = "#27324a";
+    ctx.beginPath(); ctx.arc(cx, cy, 11, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    ctx.beginPath(); ctx.arc(cx-3, cy-3, 3, 0, Math.PI*2); ctx.fill();
+  }
+
+  function drawDoors(tr, x, y) {
+    const dx = x + tr.w - 86;
+    const dy = y + 40;
+    const dw = 56, dh = 84;
+
+    // door recess
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = "#091221";
+    rr(ctx, dx, dy, dw, dh, 16);
+    ctx.fill();
+    ctx.restore();
+
+    // door panels (open -> slide apart)
+    const open = clamp(tr.doors, 0, 1);
+    const gap = 20 * open;
+
+    ctx.save();
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = "rgba(255,255,255,0.62)";
+
+    rr(ctx, dx + 3 - gap, dy + 6, (dw/2)-4, dh-12, 12);
+    ctx.fill();
+    rr(ctx, dx + (dw/2)+1 + gap, dy + 6, (dw/2)-4, dh-12, 12);
+    ctx.fill();
+
+    // handle line
+    ctx.globalAlpha = 0.30;
+    ctx.fillStyle = "#20314d";
+    rr(ctx, dx + (dw/2)-2, dy + 18, 4, dh-36, 4);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawSeats(tr, x, y) {
+    const sx = x + 26, sy = y + 98;
+    const cols = 9;
+    for (let i=0;i<cols;i++){
+      ctx.save();
+      ctx.globalAlpha = i < tr.seats ? 0.88 : 0.22;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(sx + i*22, sy, 7, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawTramNumber(tr, x, y) {
+    // number badge
+    shadow(() => {
+      rr(ctx, x+18, y+18, 56, 44, 16);
+      ctx.fillStyle = "rgba(245,251,255,0.95)";
+      ctx.fill();
+    }, 12, 0, 6, "rgba(0,0,0,0.30)");
+
+    ctx.fillStyle = "rgba(0,0,0,0.38)";
+    ctx.font = "900 28px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText(String(tr.number), x+38, y+48);
+  }
+
+  function drawStopTimer(tr, x, y) {
+    if (tr.state !== "stopped") return;
+
+    const w = tr.w - 40, h = 10;
+    const px = x + 20, py = y + tr.h - 18;
+
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    rr(ctx, px, py, w, h, 6);
+    ctx.fillStyle = "#091221";
+    ctx.fill();
+    ctx.restore();
+
+    const frac = clamp(tr.stopTime / tr.stopMax, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = 0.62;
+    rr(ctx, px, py, w*frac, h, 6);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawParticles() {
+    for (const p of state.particles) {
+      const u = clamp(1 - p.tt / p.life, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = u * 0.9;
+      ctx.fillStyle = p.col;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r*u, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function drawPopups() {
+    ctx.save();
+    ctx.font = "800 22px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    for (const p of state.popups) {
+      const u = clamp(1 - p.tt / p.life, 0, 1);
+      ctx.globalAlpha = u;
+      ctx.fillStyle = p.col;
+      ctx.fillText(p.text, p.x, p.y);
+    }
+    ctx.restore();
+  }
+
+  function drawOverlay(type) {
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    ctx.fillStyle = "rgba(5,10,20,0.85)";
+    ctx.fillRect(0,0,VW,VH);
+    ctx.globalAlpha = 1;
+
+    const panelW = 760, panelH = 330;
+    const px = (VW-panelW)/2, py = (VH-panelH)/2 - 30;
+
+    shadow(() => {
+      rr(ctx, px, py, panelW, panelH, 28);
+      ctx.fillStyle = "#111a2b";
+      ctx.fill();
+    }, 26, 0, 14, "rgba(0,0,0,0.45)");
+
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "900 44px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillText(type === "win" ? "Nice job!" : "Station got busy!", px + 56, py + 98);
+
+    ctx.font = "700 24px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.82)";
+    ctx.fillText(`People who left: ${state.leftCount}`, px + 56, py + 150);
+
+    const sub = type === "win" ? "You kept the platform calm." : "Too many people got tired of waiting.";
+    ctx.fillText(sub, px + 56, py + 184);
+
+    const bx = VW/2 - 150, by = VH/2 + 88, bw = 300, bh = 76;
+    shadow(() => {
+      rr(ctx, bx, by, bw, bh, 22);
+      ctx.fillStyle = type === "win" ? "#3aa0ff" : "#45d07a";
+      ctx.fill();
+    }, 18, 0, 10, "rgba(0,0,0,0.4)");
+
+    ctx.fillStyle = "rgba(255,255,255,0.96)";
+    ctx.font = "900 26px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+    const bt = "Play again";
+    const tw = ctx.measureText(bt).width;
+    ctx.fillText(bt, bx + (bw - tw)/2, by + 50);
+
+    ctx.restore();
+  }
+
+  function render() {
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
+    drawBackground();
+    drawQueueGuide();
+
+    // Draw people (back-to-front)
+    for (const p of queue) {
+      if (p.state === "walking_in" || p.state === "queued" || p.state === "boarding" || p.state === "leaving") {
+        drawPerson(p);
+      }
+    }
+
+    // Draw trams (rear first so front overlaps nicely)
+    const rear = trams.find(t=>t.stopIndex===1);
+    const front= trams.find(t=>t.stopIndex===0);
+    if (rear) drawTram(rear);
+    if (front) drawTram(front);
+
+    drawParticles();
+    drawPopups();
+    drawHUD();
+
+    if (state.mode === "win") drawOverlay("win");
+    if (state.mode === "lose") drawOverlay("lose");
+
+    ctx.restore();
+  }
+
+  // --------- Main loop ---------
+  function frame(now) {
+    const dt = Math.min(0.033, (now - last)/1000);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
